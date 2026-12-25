@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+// Modified by superdex-cuda: islands too small to gain from the GPU keep to the CPU when the fused
+// conjugate gradient is asked for.
+
 #include "mochi_simulation.h"
 
 #include "mochi_actor_convergence.h"
@@ -126,6 +129,14 @@ void mochi::GetIslandNewtonParams(
   outNewtonParams.lParams.restartSize = simParams.linearSolver.restartSize;
   outNewtonParams.lParams.abortIfNotSpd = simParams.linearSolver.abortIfNotSpd;
   outNewtonParams.lParams.verbosity = simParams.linearSolver.verbosity;
+
+  // superdex-cuda: an island of a few rigid bodies is solved faster on the CPU than it is uploaded.
+  int constexpr kMinGpuDofs = 1000;
+  if (details::UsesFusedPcg(outNewtonParams.lParams) && numDofs < kMinGpuDofs) {
+    outNewtonParams.lParams.solverType = numDofs <= 50 ? LinearSolverType::LDLT : LinearSolverType::CG;
+    outNewtonParams.lParams.preconditionerType =
+        numDofs <= 50 ? PreconditionerType::None : PreconditionerType::PerActor;
+  }
 }
 
 void mochi::SetDirichletBCs(

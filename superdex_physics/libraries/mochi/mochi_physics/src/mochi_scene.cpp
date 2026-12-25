@@ -14,7 +14,14 @@
  * limitations under the License.
  */
 
+// Modified by superdex-cuda: with the environment variable SDX_PROFILE set, every step prints its island
+// timings to stderr (see CUDA.md).
+
 #include "mochi_scene.h"
+
+#if MOCHI_USE_CUDA
+#include <mochi_core/linear_algebra/cuda/cuda_fused_pcg.h>
+#endif
 
 #include "mochi_actor.h"
 #include "mochi_actor_convergence.h"
@@ -44,6 +51,7 @@
 #include "mochi_rigid.h"
 #include "mochi_rod.h"
 #include "mochi_scene_debugger.h"
+#include "mochi_scene_profiler.h"
 #include "mochi_shape.h"
 #include "mochi_shell_init.h"
 #include "mochi_simulation.h"
@@ -78,6 +86,8 @@
 #include <mochi_physics/utils/mochi_prefab.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -785,6 +795,12 @@ void SceneImpl::Step(double timeStepSec) {
         sleep::WakeAll(_registry);
       }
 
+      // superdex-cuda: SDX_PROFILE=1 prints the island timings of every step to stderr.
+      static bool const sdxProfile = std::getenv("SDX_PROFILE") != nullptr;
+      if (sdxProfile) {
+        profiler::Enable(_registry);
+      }
+
       // ECS compute velocities and prepare actors
       PreStepEcs(_registry);
 
@@ -796,6 +812,63 @@ void SceneImpl::Step(double timeStepSec) {
 
       stepDuration = ToSeconds(timer.GetElapsed());
       stepProfile.stepSec = stepDuration;
+      if (sdxProfile) {
+        CIslandStats sum;
+        int islands = 0, dofs = 0, newton = 0, linear = 0, lineSearch = 0;
+        for (auto&& [island, info, stats, solver] :
+             _registry
+                 .view<
+                     CIslandDofInfo const,
+                     CIslandStats const,
+                     CIslandSolverStats const,
+                     TagIslandIsAwake const>()
+                 .each()) {
+          ++islands;
+          dofs += info.dofsSize;
+          sum.contactSec += stats.contactSec;
+          sum.assemblySec += stats.assemblySec;
+          sum.solveSec += stats.solveSec;
+          sum.queriesSec += stats.queriesSec;
+          for (auto const& stage : solver.stages) {
+            newton += stage.numIterDone;
+            linear += stage.numLinearIterDone;
+            lineSearch += stage.numLSIterDone;
+          }
+        }
+        std::fprintf(
+            stderr,
+            "SDX %d %d %d %d %d %.4f %.4f %.4f %.4f %.4f\n",
+            islands,
+            dofs,
+            newton,
+            linear,
+            lineSearch,
+            1e3 * stepDuration,
+            1e3 * sum.contactSec,
+            1e3 * sum.assemblySec,
+            1e3 * sum.solveSec,
+            1e3 * sum.queriesSec);
+#if MOCHI_USE_CUDA
+        auto const fused = krylov::TakeFusedTimes(true);
+        std::fprintf(
+            stderr,
+            "SDXG %ld %ld %ld %ld %.4f %.4f %.4f %.4f\n",
+            fused.solves,
+            fused.rows,
+            fused.blocks,
+            fused.iterations,
+            1e-3 * fused.gatherUs,
+            1e-3 * fused.fillUs,
+            1e-3 * fused.uploadUs,
+            1e-3 * fused.solveUs);
+        std::fprintf(
+            stderr,
+            "SDXK %ld %ld %ld %ld %ld %ld %.4f %.4f %.4f\n",
+            fused.kindCount[0], fused.kindCount[1], fused.kindCount[2],
+            fused.kindEntries[0], fused.kindEntries[1], fused.kindEntries[2],
+            1e-3 * fused.kindUs[0], 1e-3 * fused.kindUs[1], 1e-3 * fused.kindUs[2]);
+#endif
+      }
 
       ComputeAggregateSolverSceneStats(_registry, _lastSolverStats, _lastDebugStats);
     } else {

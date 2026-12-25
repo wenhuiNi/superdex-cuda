@@ -44,6 +44,50 @@ if (ACCELERATE_LIBRARY)
     target_link_libraries(mochi_core PUBLIC ${ACCELERATE_LIBRARY})
 endif ()
 
+# Added by superdex-cuda: builds the CUDA sources under src/linear_algebra/cuda, upstream's and the fused
+# conjugate gradient. Tried on Linux x86-64 with GCC 13 and CUDA 12.8.
+if (MOCHI_USE_CUDA)
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    target_compile_definitions(mochi_core PUBLIC "MOCHI_USE_CUDA=1")
+    target_link_libraries(mochi_core PUBLIC CUDA::cudart CUDA::cublas CUDA::cusparse CUDA::cusolver)
+
+    # The host options of MOCHI_COMPILE_OPTIONS do not suit nvcc, so device files are targets of their
+    # own. The Mochi headers they include need the instruction sets of the host build.
+    set(_mochi_cu_host_flags)
+    if (MOCHI_ARCH_X64 AND NOT MSVC)
+        set(_mochi_cu_host_flags "-mbmi2,-mlzcnt,-mpclmul,-mfma,-mf16c")
+        if (MOCHI_USE_AVX512)
+            string(APPEND _mochi_cu_host_flags ",-mavx512f,-mavx512cd,-mavx512bw,-mavx512dq,-mavx512vl")
+        else ()
+            string(APPEND _mochi_cu_host_flags ",-mavx2")
+        endif ()
+    endif ()
+    function (_mochi_add_cuda_objects target_name into)
+        add_library(${target_name} OBJECT ${ARGN})
+        set_target_properties(${target_name} PROPERTIES
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON CUDA_VISIBILITY_PRESET hidden)
+        target_include_directories(${target_name} PRIVATE $<TARGET_PROPERTY:mochi_core,INCLUDE_DIRECTORIES>)
+        target_compile_definitions(${target_name} PRIVATE $<TARGET_PROPERTY:mochi_core,COMPILE_DEFINITIONS>)
+        if (_mochi_cu_host_flags)
+            target_compile_options(${target_name} PRIVATE "SHELL:-Xcompiler ${_mochi_cu_host_flags}")
+        endif ()
+        target_compile_options(${target_name} PRIVATE --extended-lambda -w)
+        target_sources(${into} PRIVATE $<TARGET_OBJECTS:${target_name}>)
+    endfunction ()
+
+    file(GLOB_RECURSE _mochi_cu_srcs "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu")
+    _mochi_add_cuda_objects(mochi_core_cuda mochi_core ${_mochi_cu_srcs})
+
+    # The unit tests of the CUDA code have device files as well, which mochi_add_executable does not pick up.
+    if (TARGET mochi_core_test)
+        file(GLOB_RECURSE _mochi_cu_test_srcs "${CMAKE_CURRENT_SOURCE_DIR}/test/*.cu")
+        if (_mochi_cu_test_srcs)
+            _mochi_add_cuda_objects(mochi_core_test_cuda mochi_core_test ${_mochi_cu_test_srcs})
+        endif ()
+    endif ()
+endif ()
+
 if (MOCHI_USE_EIGEN)
     target_compile_definitions(mochi_core PUBLIC "MOCHI_USE_EIGEN=1")
     target_link_libraries(mochi_core PUBLIC Eigen3::Eigen)

@@ -2,6 +2,11 @@
 
 > A unified platform for dexterous manipulation research
 
+> **superdex-cuda.** This is an unofficial fork of Project SuperDex 1.2.0 that solves large simulation
+> islands on an NVIDIA GPU. It is not affiliated with or endorsed by Meta. What it adds, how to build
+> and use it, what was measured and what it cannot do are in [CUDA.md](CUDA.md). Everything below
+> this note is the README of Project SuperDex, unchanged.
+
 **Welcome to Project SuperDex.**
 
 SuperDex brings together a purpose-built physics engine, robotics authoring

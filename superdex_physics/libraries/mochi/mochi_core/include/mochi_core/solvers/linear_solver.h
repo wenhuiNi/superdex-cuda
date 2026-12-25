@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+// Modified by superdex-cuda: with MOCHI_USE_CUDA, CUDA_CG with the block-Jacobi preconditioner takes the
+// matrices of an island as they are (cuda_fused_island.h) instead of one merged matrix.
+
 #pragma once
 
 #include <mochi_core/linear_algebra/any_matrix.h>
@@ -43,6 +46,7 @@
 #include <mochi_core/linear_algebra/sparse_matrix.h>
 #include <mochi_core/linear_algebra/utils/matrix_concepts.h>
 #include <mochi_core/linear_algebra/utils/matrix_conversions.h>
+#include <mochi_core/solvers/cuda_fused_island.h>
 #include <mochi_core/solvers/krylov_solver.h>
 #include <mochi_core/solvers/linear_solver_params.h>
 #include <mochi_core/solvers/per_actor_preconditioner.h>
@@ -134,14 +138,17 @@ inline constexpr bool IsIterativeSolver(LinearSolverType const& solverType) {
 /// not CUDA (solving with IslandOperators is not supported on CUDA), and the preconditioner must be
 /// computable from the IslandOperators (if it requires condensing the global matrix, it's more
 /// efficient to use the global matrix also for the matrix-vector products).
-[[nodiscard]] inline constexpr bool UseIslandOperators(KrylovSolverParams const& params) {
+[[nodiscard]] inline bool UseIslandOperators(KrylovSolverParams const& params) {
+  if (UsesFusedPcg(params)) {
+    return true;
+  }
   return IsIterativeSolver(params.solverType) && !IsCudaSolver(params.solverType) &&
       ((params.preconditionerType == PreconditionerType::None) ||
        IsPerActorPreconditioner(params.preconditionerType));
 }
 
 /// @brief Whether a linear solve with the given parameters applies one preconditioner per actor.
-[[nodiscard]] inline constexpr bool UsesPerActorPreconditioners(KrylovSolverParams const& params) {
+[[nodiscard]] inline bool UsesPerActorPreconditioners(KrylovSolverParams const& params) {
   return UseIslandOperators(params) && IsPerActorPreconditioner(params.preconditionerType);
 }
 
@@ -548,6 +555,21 @@ LinearSolverStatus LinearSolver<T>::Solve(
     } else if (
         _params.solverType == LinearSolverType::CudaCG ||
         _params.solverType == LinearSolverType::CudaGMRES) {
+#if MOCHI_USE_CUDA
+      if constexpr (IsIslandOperators<MatrixType>) {
+        if constexpr (std::is_same_v<T, float>) {
+          if (initialGuessHint == InitialGuessHint::Zero) {
+            if (auto const status = details::SolveIslandFused(A, b.Data(), x.Data(), _params)) {
+              return *status;
+            }
+          }
+        }
+        // Upstream's CUDA solvers take one matrix.
+        auto const merged = A.CondenseFullMatrix();
+        return std::visit(
+            [&](auto const& mat) { return CudaIterativeSolve<kPrecBlockSize>(AsConstView(mat), b, x); }, merged);
+      }
+#endif
       return CudaIterativeSolve<kPrecBlockSize>(A, b, x);
     }
     MOCHI_ASSERT(false, "Unsupported solver.");

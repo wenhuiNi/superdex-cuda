@@ -68,6 +68,8 @@ option(MOCHI_BUILD_ALL "Build all mochi targets" OFF)
 #-----------------------------------------------------------------------------
 
 option(MOCHI_USE_AVX512 "Compile with AVX512 instructions. Requires a compatible CPU." OFF)
+# Added by superdex-cuda: upstream ships the CUDA linear solvers without a switch to build them.
+option(MOCHI_USE_CUDA "Compile the CUDA linear solvers (needs the CUDA Toolkit)" OFF)
 option(MOCHI_USE_CCACHE "Let third-party builds wrap the compiler in ccache if one is found" OFF)
 option(MOCHI_USE_DOUBLE_PRECISION "Use 64-bit double-precision floating point" OFF)
 option(MOCHI_USE_EIGEN "Compile with Eigen to enable some experimental features" ON)

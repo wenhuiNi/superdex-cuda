@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+// Modified by superdex-cuda: calls DefineContactBulk and DefineCuda of pybind_contact_bulk.cpp and pybind_cuda.cpp.
+
 // @not-generated: This file is maintained by hand. The generated code goes into the "generated"
 // folder and is invoked via mochi::DefineAll.
 
@@ -32,6 +34,12 @@
 
 using namespace mochi;
 namespace nb = nanobind;
+
+namespace mochi {
+// Added by superdex-cuda: pybind_contact_bulk.cpp and pybind_cuda.cpp.
+void DefineContactBulk(nb::module_& m);
+void DefineCuda(nb::module_& m);
+} // namespace mochi
 
 NB_MODULE(MOCHI_PHYSICS_MODULE_NAME, m) {
   // The extension module lives until interpreter shutdown, so its bound types, functions, and
@@ -429,6 +437,9 @@ Raises:
 
   // Insert generated bindings here
   mochi::DefineAll(m);
+  // superdex-cuda. After the generated code, as the first adds to its Actor class.
+  mochi::DefineContactBulk(m);
+  mochi::DefineCuda(m);
 
   // Override release_shape to accept None (equivalent to default-constructed ShapeHandle)
   m.def(
