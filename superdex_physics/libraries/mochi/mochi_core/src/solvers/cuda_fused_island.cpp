@@ -29,8 +29,11 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <deque>
+#include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -68,12 +71,14 @@ struct Regrouped {
 struct Parts {
   std::vector<int> padded; // scalar row of the island -> scalar row on the GPU
   std::vector<Part> list;
-  std::deque<BlockViewStructure<3>> structures; // of the matrices that come in scalar format
-  std::deque<Regrouped> regrouped;
-  mutable std::vector<int> slot; // scratch of Regroup: block column -> place in the current block row
-  krylov::FusedPcgTimes times; // of this island, while profiling
+  std::vector<Regrouped> regrouped; // one for each part, for those that need it
 
-  void Add(int row, int col, AnyMatrixView<float const> const& any) {
+  // Makes room for ``count`` matrices, which Set may then fill in at the same time.
+  void Reserve(int count) {
+    list.resize(count), regrouped.resize(count);
+  }
+
+  void Set(int k, int row, int col, AnyMatrixView<float const> const& any) {
     int const rows = GetNumRows(any), cols = GetNumCols(any);
     int const r0 = padded[row], c0 = padded[col];
     bool const aligned = r0 % 3 == 0 && c0 % 3 == 0 && padded[row + rows - 1] == r0 + rows - 1 &&
@@ -88,29 +93,27 @@ struct Parts {
     int kind = 0;
     if (blocks && aligned) {
       take(blocks->Pointers(), blocks->Indices(), blocks->Values().data());
-    } else if (scalar && aligned && IsBlockable<3>(*scalar)) {
-      auto const& s = structures.emplace_back(BlockedStructure<3>(*scalar));
-      take(s.ptr, s.ndIndices, scalar->Values().data());
-      kind = 1;
-    } else if (scalar && TakeBlocks(row, col, *scalar, part)) {
+    } else if (scalar && TakeBlocks(row, col, *scalar, part, regrouped[k])) {
       kind = 1;
     } else {
-      auto const& s = regrouped.emplace_back(Regroup(row, col, any));
+      auto const& s = regrouped[k] = Regroup(row, col, any);
       part.row = s.first, part.col = 0; // its columns are those of the GPU system
       take(s.ptr, s.idx, s.values.data());
       kind = 2;
     }
     if (krylov::FusedProfile()) {
-      times.kindUs[kind] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - began).count();
-      times.kindCount[kind] += 1, times.kindEntries[kind] += part.ptr[part.rows];
+      krylov::FusedPcgTimes t;
+      t.kindUs[kind] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - began).count();
+      t.kindCount[kind] = 1, t.kindEntries[kind] = part.ptr[part.rows];
+      krylov::AddFusedTimes(t);
     }
-    list.push_back(part);
+    list[k] = part;
   }
 
   // A scalar matrix whose entries are whole 3x3 blocks of the GPU system although its rows and columns
   // as a whole are not: the matrix of one soft body that is given over the rest of the island, for example.
   // Its values stay where they are. Refused where Regroup would give other blocks or another order.
-  bool TakeBlocks(int row, int col, SparseMatrixView<float const> const& m, Part& part) {
+  bool TakeBlocks(int row, int col, SparseMatrixView<float const> const& m, Part& part, Regrouped& out) const {
     auto const ptr = m.Pointers();
     int const rows = m.Rows(), entries = rows > 0 ? int(ptr[rows]) : 0;
     if (entries == 0 || ptr[0] != 0) return false;
@@ -120,7 +123,7 @@ struct Parts {
     if ((end - begin) % 3 != 0 || r0 % 3 != 0 || padded[row + end - 1] != r0 + end - begin - 1) return false;
     int const* const all = m.Indices().data();
     float const* const values = m.Values().data();
-    Regrouped& out = regrouped.emplace_back();
+    out = {};
     out.ptr.reserve((end - begin) / 3 + 1), out.idx.reserve(entries / 9);
     bool fine = true;
     for (int r = begin; r < end && fine; r += 3) {
@@ -139,10 +142,7 @@ struct Parts {
         out.idx.push_back(before = c / 3);
       }
     }
-    if (!fine) {
-      regrouped.pop_back();
-      return false;
-    }
+    if (!fine) return false;
     out.ptr.push_back(entries / 9);
     part.row = r0 / 3, part.col = 0, part.rows = (end - begin) / 3;
     part.ptr = out.ptr.data(), part.idx = out.idx.data(), part.values = values;
@@ -161,6 +161,7 @@ struct Parts {
     out.ptr.assign(last - first + 2, 0);
     // Blocks of the current block row: where the block of a column sits, and the columns that have one.
     // A row of an articulation against a soft body has hundreds of blocks, so they are not searched for.
+    thread_local std::vector<int> slot;
     slot.assign(blockRows, -1);
     std::vector<int> order;
     std::vector<std::pair<int, std::array<float, 9>>> line;
@@ -218,6 +219,167 @@ struct Parts {
     return out;
   }
 };
+
+// The preconditioner of an island, kept while the same actors make up the island. Its patches are cut
+// when these actors first meet; its numbers are computed anew when it has worn out.
+struct KeptTwoLevel {
+  std::vector<std::uint64_t> key;
+  long used = 0;
+  bool isBusy = false;
+  krylov::TwoLevel twoLevel;
+};
+
+// Never destroyed: the CUDA runtime may be gone when the program ends.
+std::mutex& KeptMutex() {
+  static auto* const mutex = new std::mutex;
+  return *mutex;
+}
+
+struct GiveBack {
+  void operator()(KeptTwoLevel* kept) const {
+    std::scoped_lock const lock(KeptMutex());
+    kept->isBusy = false;
+  }
+};
+using LentTwoLevel = std::unique_ptr<KeptTwoLevel, GiveBack>;
+
+// The one kept for this key, or an empty one in the place of the one that has not been used for longest.
+// Null when all of them are in use.
+LentTwoLevel Lend(std::vector<std::uint64_t> const& key) {
+  static auto* const all = new std::deque<KeptTwoLevel>;
+  static long clock = 0;
+  int constexpr kMost = 32;
+  std::scoped_lock const lock(KeptMutex());
+  KeptTwoLevel* found = nullptr;
+  for (auto& one : *all) {
+    if (one.key == key) found = &one;
+  }
+  if (found && found->isBusy) return nullptr;
+  if (!found && isize(*all) < kMost) found = &all->emplace_back();
+  if (!found) {
+    for (auto& one : *all) {
+      if (!one.isBusy && (!found || one.used < found->used)) found = &one;
+    }
+    if (!found) return nullptr;
+  }
+  if (found->key != key) found->key = key, found->twoLevel = {};
+  found->used = ++clock, found->isBusy = true;
+  return LentTwoLevel{found};
+}
+
+// What the coarse level needs to know about the actors of an island.
+struct Bodies {
+  std::vector<int> first; // block row on the GPU that each actor starts at, and the end
+  std::vector<bool> isSoft; // whether each block row of the actor is a node whose place is known
+};
+
+// Empty when the island does not say which of its rows are nodes, or which actors it is made of.
+std::optional<Bodies> FindBodies(IslandOperators<float> const& A, Parts const& parts, int blockRows) {
+  auto const& actors = A.GetActorPreconditioners();
+  auto const& matrices = A.GetActorMatrices();
+  if (actors.empty() || actors.size() != matrices.size()) return {};
+  Bodies out;
+  for (int a = 0; a < isize(actors); ++a) {
+    if (actors[a].identity == 0 || actors[a].offset != matrices[a].first) return {};
+    if (a > 0 && actors[a].offset <= actors[a - 1].offset) return {};
+    size_t const known = actors[a].nodePositions.reference.size();
+    out.first.push_back(parts.padded[actors[a].offset] / 3);
+    out.isSoft.push_back(known > 0 && known == size_t(GetNumRows(matrices[a].second)));
+  }
+  out.first.push_back(blockRows);
+  return out;
+}
+
+// Soft bodies whose nodes are tied to each other one by one, such as a skin and what fills it, are cut
+// together, so that a patch holds a node of the one with its counterpart of the other.
+krylov::PatchNodes SortNodes(Bodies const& bodies, Parts const& parts, int blockRows) {
+  int const count = isize(bodies.isSoft);
+  auto const rowsOf = [&](int a) { return bodies.first[a + 1] - bodies.first[a]; };
+  std::vector<int> actorOf(blockRows, 0), group(count);
+  for (int a = 0; a < count; ++a) {
+    group[a] = a;
+    std::fill(actorOf.begin() + bodies.first[a], actorOf.begin() + bodies.first[a + 1], a);
+  }
+  auto const root = [&](int a) {
+    while (group[a] != a) a = group[a];
+    return a;
+  };
+  // Of each pair of actors: how many rows of the one have a block with the other.
+  std::vector<int> met(size_t(count) * count, 0), last(size_t(count) * count, -1);
+  for (Part const& p : parts.list) {
+    for (int r = 0; r < p.rows; ++r) {
+      int const row = p.row + r, a = actorOf[row];
+      for (int k = p.ptr[r]; k < p.ptr[r + 1]; ++k) {
+        size_t const pair = size_t(a) * count + actorOf[p.idx[k] + p.col];
+        if (last[pair] != row) last[pair] = row, ++met[pair];
+      }
+    }
+  }
+  for (int a = 0; a < count; ++a) {
+    for (int b = 0; b < count; ++b) {
+      if (a == b || !bodies.isSoft[a] || !bodies.isSoft[b]) continue;
+      if (10 * met[size_t(a) * count + b] >= 9 * Min(rowsOf(a), rowsOf(b))) group[Max(root(a), root(b))] = Min(root(a), root(b));
+    }
+  }
+  krylov::PatchNodes out;
+  std::vector<int> place(count, -1); // of a group among out.soft
+  for (int a = 0; a < count; ++a) {
+    std::vector<int>* to = nullptr;
+    if (bodies.isSoft[a]) {
+      int& at = place[root(a)];
+      if (at < 0) at = isize(out.soft), out.soft.emplace_back();
+      to = &out.soft[at];
+    } else {
+      to = &out.stiff.emplace_back();
+    }
+    for (int row = bodies.first[a]; row < bodies.first[a + 1]; ++row) to->push_back(row);
+  }
+  return out;
+}
+
+// The preconditioner with a coarse level for this island. Null when the island does not suit it.
+LentTwoLevel FindTwoLevel(IslandOperators<float> const& A, Parts const& parts, int blockRows) {
+  int constexpr kShare = 2, kLeastRows = 32;
+  auto const bodies = FindBodies(A, parts, blockRows);
+  if (!bodies) return nullptr;
+  auto const& actors = A.GetActorPreconditioners();
+  std::vector<std::uint64_t> key{std::uint64_t(blockRows)};
+  for (auto const& actor : actors) {
+    key.insert(key.end(), {actor.identity, std::uint64_t(actor.offset), std::uint64_t(actor.nodePositions.reference.size())});
+  }
+  LentTwoLevel lent = Lend(key);
+  if (!lent) return nullptr;
+  krylov::TwoLevel& out = lent->twoLevel;
+  bool const isNew = out.layout.newRow.empty();
+  if (!isNew && out.layout.groups == 0) return nullptr;
+  if (!isNew && !out.IsWorn()) return lent;
+
+  std::vector<float> place(3 * size_t(blockRows), 0.f);
+  std::vector<float const*> turn(blockRows, nullptr);
+  for (int a = 0; a < isize(actors); ++a) {
+    if (!bodies->isSoft[a]) continue;
+    auto const& nodes = actors[a].nodePositions;
+    float const* const R = actors[a].toWorld.data();
+    for (int i = 0; i < isize(nodes.reference) / 3; ++i) {
+      int const row = bodies->first[a] + i;
+      float local[3];
+      for (int k = 0; k < 3; ++k) local[k] = nodes.reference[3 * i + k] + nodes.displacement[3 * i + k];
+      for (int k = 0; k < 3; ++k) {
+        place[3 * size_t(row) + k] = R[3 * k] * local[0] + R[3 * k + 1] * local[1] + R[3 * k + 2] * local[2] + R[9 + k];
+      }
+      turn[row] = R;
+    }
+  }
+  if (isNew) {
+    out.layout = krylov::MakePatchLayout(SortNodes(*bodies, parts, blockRows), place, blockRows, krylov::MostPatches(), kLeastRows, kShare);
+    if (out.layout.groups == 0) {
+      out.layout.newRow.assign(1, 0); // known not to work
+      return nullptr;
+    }
+  }
+  out.modes = krylov::PatchModes(out.layout, place, turn);
+  return lent;
+}
 } // namespace
 
 std::optional<LinearSolverStatus>
@@ -238,8 +400,17 @@ SolveIslandFused(IslandOperators<float> const& A, float const* b, float* x, Kryl
     for (end += rows; end % 3 != 0; ++end) empty.push_back(end);
   }
   int const n = end / 3;
-  for (auto const& [offset, matrix] : A.GetActorMatrices()) parts.Add(offset, offset, matrix);
-  for (auto const& [row, col, matrix, _] : A.GetInteractionMatrices()) parts.Add(row, col, matrix);
+  auto const& own = A.GetActorMatrices();
+  auto const& shared = A.GetInteractionMatrices();
+  parts.Reserve(isize(own) + isize(shared));
+  ParallelForN("FusedPcgGather", isize(parts.list), 1, [&](int k) {
+    if (k < isize(own)) {
+      parts.Set(k, own[k].first, own[k].first, own[k].second);
+    } else {
+      auto const& [row, col, matrix, _] = shared[k - isize(own)];
+      parts.Set(k, row, col, matrix);
+    }
+  });
   Regrouped ones;
   if (!empty.empty()) {
     ones.ptr.assign(n + 1, 0);
@@ -253,9 +424,16 @@ SolveIslandFused(IslandOperators<float> const& A, float const* b, float* x, Kryl
     parts.list.push_back({.row = 0, .rows = n, .col = 0, .ptr = ones.ptr.data(), .idx = ones.idx.data(), .values = ones.values.data()});
   }
 
+  auto const layoutBegan = std::chrono::steady_clock::now();
+  LentTwoLevel const lent = params.twoLevelTol > 0 ? FindTwoLevel(A, parts, n) : nullptr;
+  double const layoutUs = since(layoutBegan);
+  // The coarse level puts the block rows into an order of its own.
+  int const* const order = lent ? lent->twoLevel.layout.newRow.data() : nullptr;
+  auto const place = [order](int row) { return order ? order[row] : row; };
+
   std::vector<int> start(n + 1, 0);
   for (Part const& p : parts.list) {
-    for (int r = 0; r < p.rows; ++r) start[p.row + r + 1] += p.ptr[r + 1] - p.ptr[r];
+    for (int r = 0; r < p.rows; ++r) start[place(p.row + r) + 1] += p.ptr[r + 1] - p.ptr[r];
   }
   for (int r = 0; r < n; ++r) start[r + 1] += start[r];
 
@@ -264,7 +442,9 @@ SolveIslandFused(IslandOperators<float> const& A, float const* b, float* x, Kryl
   krylov::FusedPcgSystem system(n, start[n]);
   std::memcpy(system.rowPtr, start.data(), (n + 1) * sizeof(int));
   std::memset(system.b, 0, 3 * size_t(n) * sizeof(float));
-  for (int k = 0; k < A.Rows(); ++k) system.b[parts.padded[k]] = b[k];
+  system.twoLevel = lent ? &lent->twoLevel : nullptr;
+  auto const scalarPlace = [&](int k) { return 3 * place(parts.padded[k] / 3) + parts.padded[k] % 3; };
+  for (int k = 0; k < A.Rows(); ++k) system.b[scalarPlace(k)] = b[k];
   int constexpr kRows = 256;
   ParallelForN("FusedPcgFill", (n + kRows - 1) / kRows, 1, [&](int chunk) {
     int const from = chunk * kRows, to = Min(n, from + kRows);
@@ -274,8 +454,8 @@ SolveIslandFused(IslandOperators<float> const& A, float const* b, float* x, Kryl
       for (int r = Max(from, p.row); r < last; ++r) {
         int const begin = p.ptr[r - p.row], count = p.ptr[r - p.row + 1] - begin;
         if (count == 0) continue;
-        int const at = start[r], total = start[r + 1] - at, done = filled[r - from];
-        for (int k = 0; k < count; ++k) system.colIdx[at + done + k] = p.idx[begin + k] + p.col;
+        int const row = place(r), at = start[row], total = start[row + 1] - at, done = filled[r - from];
+        for (int k = 0; k < count; ++k) system.colIdx[at + done + k] = place(p.idx[begin + k] + p.col);
         for (int k = 0; k < 3; ++k) {
           std::memcpy(
               system.values + 9 * size_t(at) + 3 * (size_t(k) * total + done),
@@ -291,13 +471,20 @@ SolveIslandFused(IslandOperators<float> const& A, float const* b, float* x, Kryl
   auto const solveBegan = std::chrono::steady_clock::now();
   std::vector<float> solution(3 * size_t(n));
   auto const result = system.Solve(
-      solution.data(), {params.relTol, params.absTol, params.relDivTol, params.maxIter, params.abortIfNotSpd});
+      solution.data(),
+      {.relTol = params.relTol,
+       .absTol = params.absTol,
+       .relDivTol = params.relDivTol,
+       .maxIter = params.maxIter,
+       .abortIfNotSpd = params.abortIfNotSpd,
+       .energyTol = params.twoLevelTol});
   if (krylov::FusedProfile()) {
-    krylov::FusedPcgTimes& t = parts.times;
+    krylov::FusedPcgTimes t;
     t.gatherUs = gatherUs, t.fillUs = fillUs, t.solveUs = since(solveBegan), t.iterations = result.iterations;
+    t.layoutUs = layoutUs;
     krylov::AddFusedTimes(t);
   }
-  for (int k = 0; k < A.Rows(); ++k) x[k] = solution[parts.padded[k]];
+  for (int k = 0; k < A.Rows(); ++k) x[k] = solution[scalarPlace(k)];
   return LinearSolverStatus{
       .numIterDone = result.iterations,
       .residualNorm = result.residualNorm,

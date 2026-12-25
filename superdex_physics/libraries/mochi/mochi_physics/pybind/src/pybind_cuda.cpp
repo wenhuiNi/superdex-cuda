@@ -17,7 +17,8 @@
 // Added by superdex-cuda; not part of upstream SuperDex.
 // @not-generated: This file is maintained by hand.
 //
-// Whether this build can solve on a GPU, and where the time of the GPU solves went.
+// Whether this build can solve on a GPU, where the time of the GPU solves went, and the solver parameters
+// that superdex-cuda adds.
 
 #include "pybind_include.h"
 
@@ -27,9 +28,40 @@
 
 namespace nb = nanobind;
 
+namespace {
+
+/// Adds a property to a class that the generated bindings define.
+template <typename Params>
+void AddTolerance(char const* name, mochi::real Params::* member, char const* doc) {
+  nb::object const read = nb::cpp_function([member](Params const& self) { return self.*member; });
+  nb::object const write = nb::cpp_function([member](Params& self, mochi::real value) { self.*member = value; });
+  nb::object const property = nb::module_::import_("builtins").attr("property");
+  nb::setattr(nb::type<Params>(), name, property(read, write, nb::none(), doc));
+}
+
+} // namespace
+
 namespace mochi {
 
 void DefineCuda(nb::module_& m) {
+  AddTolerance(
+      "two_level_tol",
+      &LinearSolverParams::twoLevelTol,
+      "Gives :class:`CUDA_CG <superdex.physics.LinearSolverType>` with :class:`BLOCK_JACOBI\n"
+      "<superdex.physics.PreconditionerType>` a second, coarse level, and stops the solve when its error, in\n"
+      "the energy norm, is about this share of the solution. 0, the default, leaves the coarse level out;\n"
+      "1e-2 is a good value. Only islands with a soft body use it.");
+  AddTolerance(
+      "step_energy_tol",
+      &NonLinearSolverParams::stepEnergyTol,
+      "Ends the iterations of an island after a step whose energy dx A dx [J] is this small. 0, the\n"
+      "default, disables it. Use it together with ``unbalanced_tol``.");
+  AddTolerance(
+      "unbalanced_tol",
+      &NonLinearSolverParams::unbalancedTol,
+      "Goes on after such a step while the forces on a body do not add up to its inertia, to within this\n"
+      "acceleration [m/s^2]. 0, the default, disables it.");
+
   m.def(
       "is_cuda_available",
       []() { return IsCudaSolverAvailable(); },
@@ -51,6 +83,8 @@ void DefineCuda(nb::module_& m) {
         out["iterations"] = t.iterations;
         out["gather_ms"] = t.gatherMs, out["fill_ms"] = t.fillMs;
         out["upload_ms"] = t.uploadMs, out["solve_ms"] = t.solveMs;
+        out["coarse_solves"] = t.coarseSolves, out["builds"] = t.builds;
+        out["layout_ms"] = t.layoutMs, out["build_ms"] = t.buildMs, out["iterate_ms"] = t.iterateMs;
         char const* const kinds[3] = {"block", "scalar_blocks", "regrouped"};
         for (int k = 0; k < 3; ++k) {
           nb::dict kind;
@@ -65,6 +99,9 @@ void DefineCuda(nb::module_& m) {
       "gathering the matrices of the islands, filling the upload buffers, uploading, and solving\n"
       "(upload and iterations together). ``block``, ``scalar_blocks`` and ``regrouped`` say how many\n"
       "matrices were taken as they are, as scalar matrices of whole 3x3 blocks, or entry by entry.\n"
+      "``coarse_solves`` counts the solves with a coarse level (``two_level_tol``) and ``builds`` how often\n"
+      "their preconditioner was computed anew; ``layout_ms`` is the part of the gathering that cut soft\n"
+      "bodies into patches, ``build_ms`` and ``iterate_ms`` are parts of the solving.\n"
       "All zero in a build without CUDA.");
 }
 

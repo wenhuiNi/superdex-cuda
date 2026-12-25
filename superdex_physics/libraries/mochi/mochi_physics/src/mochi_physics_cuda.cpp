@@ -42,6 +42,8 @@ CudaSolveProfile GetCudaSolveProfile([[maybe_unused]] bool clear) {
   out.solves = t.solves, out.blockRows = t.rows, out.blocks = t.blocks, out.iterations = t.iterations;
   out.gatherMs = 1e-3 * t.gatherUs, out.fillMs = 1e-3 * t.fillUs;
   out.uploadMs = 1e-3 * t.uploadUs, out.solveMs = 1e-3 * t.solveUs;
+  out.coarseSolves = t.coarseSolves, out.builds = t.builds;
+  out.layoutMs = 1e-3 * t.layoutUs, out.buildMs = 1e-3 * t.buildUs, out.iterateMs = 1e-3 * t.iterateUs;
   for (int k = 0; k < 3; ++k) {
     out.kindMatrices[k] = t.kindCount[k], out.kindBlocks[k] = t.kindEntries[k], out.kindMs[k] = 1e-3 * t.kindUs[k];
   }

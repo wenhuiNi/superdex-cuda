@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+// Modified by superdex-cuda: stepEnergyTol and unbalancedTol.
+
 #pragma once
 
 #include <mochi_core/solvers/krylov_solver.h>
@@ -51,6 +53,8 @@ struct NewtonSolverParams {
   NonLinearSolverConvergenceMode convergenceMode = NonLinearSolverParams{}.convergenceMode; // Convergence monitoring mode.
   real absTolRes = NonLinearSolverParams{}.absTol;                  // Absolute tolerance for convergence criterion.
   real relTolRes = NonLinearSolverParams{}.relTol;                  // Relative tolerance for convergence criterion.
+  real stepEnergyTol = NonLinearSolverParams{}.stepEnergyTol;       // superdex-cuda. See @ref NonLinearSolverParams::stepEnergyTol.
+  real unbalancedTol = NonLinearSolverParams{}.unbalancedTol;       // superdex-cuda. See @ref NonLinearSolverParams::unbalancedTol.
   real solRelTol = NonLinearSolverParams{}.relStepTol;              // Relative tolerance on solution step. See @ref NonLinearSolverParams::relStepTol.
   bool stopIfNoImprovement = NonLinearSolverParams{}.stopIfNoImprovement; // Boolean for whether to stop if there is no improvement w.r.t. the previous Newton iteration in the figure of merit monitored by the line search
 

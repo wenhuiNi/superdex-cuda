@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+// Modified by superdex-cuda: what NonLinearSolverParams::stepEnergyTol and unbalancedTol need.
+
 #pragma once
 
 #include <mochi_core/solvers/actor_preconditioner.h>
@@ -23,6 +25,7 @@
 #include <mochi_core/utils/constants.h>
 #include <mochi_core/utils/dynamic_array.h>
 
+#include <array>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -108,6 +111,21 @@ class SnleProblem {
 
   // Updates and returns the value of the current problem residual. Calls UpdateObjResDRes.
   void UpdateResidual();
+
+  /// @brief superdex-cuda: assembles the matrix together with the next residual, for a caller that
+  /// knows it will need it if the solution stays.
+  void AssembleMatrixWithNextResidual(bool psd, SaturationHessianParams const& fittedSaturationHessian) {
+    _matrixWithNextResidual = {.assemDRes = true, .psdDRes = psd, .fittedSaturationHessian = fittedSaturationHessian};
+  }
+
+  /// @brief superdex-cuda: the largest acceleration [m/s^2] that the present residual means for one of
+  /// the ``bodies`` as a whole. Turning counts as the acceleration at the radius of gyration.
+  [[nodiscard]] T UnbalancedAcceleration() const;
+
+  /// @brief superdex-cuda: whether AssembleMatrixWithNextResidual has done so for the present solution.
+  [[nodiscard]] bool IsMatrixCurrent() const {
+    return _isMatrixCurrent;
+  }
 
   // Updates the problem residual derivative. Calls UpdateObjResDRes.
   void UpdateDResidual(bool psdDRes, SaturationHessianParams const& fittedSaturationHessian);
@@ -195,6 +213,16 @@ class SnleProblem {
   // convergenceMode == PerActorWeighted.
   std::vector<std::pair</*offset*/ int, ColumnVector<T> const*>> actorConvergenceWeights;
 
+  // superdex-cuda: the bodies that move freely, for UnbalancedAcceleration. A rigid body has a force and a
+  // torque as its rows, any other body a force for each node.
+  struct Body {
+    int offset, rows;
+    T mass, leastMoment = T(0); // [kg], [kg m^2]; the moment is 0 for a body that is not rigid
+    std::array<T, 9> toWorld = {1, 0, 0, 0, 1, 0, 0, 0, 1}; // rotation, by rows
+    bool goesOn = false; // it is one thing with the body before it, such as a skin with what fills it
+  };
+  std::vector<Body> bodies;
+
   // Contributions to the global residual from contact, constraints and other terms that involve 2
   // or more actors.
   std::vector<std::pair</*offset*/ int, ColumnVector<T>*>> interactionResiduals;
@@ -260,6 +288,9 @@ class SnleProblem {
   mutable bool _dirtyFullDRes =
       true; // True if per-actor dresidual assembly has changed since last GetDResidual() call.
 
+  // superdex-cuda: see AssembleMatrixWithNextResidual.
+  AssemblyParams _matrixWithNextResidual{.assemDRes = false};
+  bool _isMatrixCurrent = false;
   mutable ColumnVector<T> _fullRes; // Up-to-date if !_dirtyRes
   mutable AnyMatrix<T> _fullDRes; // Up-to-date if !_dirtyFullDRes
 };

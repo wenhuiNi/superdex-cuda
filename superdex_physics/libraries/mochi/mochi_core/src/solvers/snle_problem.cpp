@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+// Modified by superdex-cuda: AssembleMatrixWithNextResidual and UnbalancedAcceleration.
+
 #include <mochi_core/solvers/snle_problem.h>
 
 #include <mochi_core/utils/basic_utils.h>
@@ -103,6 +105,27 @@ AnyMatrixView<T const> SnleProblem<T>::GetDResidual() const {
 }
 
 template <typename T>
+T SnleProblem<T>::UnbalancedAcceleration() const {
+  auto const residual = GetResidual();
+  double most = 0, total[3] = {}, mass = 0;
+  for (size_t at = 0; at < bodies.size(); ++at) {
+    Body const& body = bodies[at];
+    bool const isRigid = body.leastMoment > T(0);
+    double sum[3] = {};
+    for (int k = 0; k < (isRigid ? 3 : body.rows); ++k) sum[k % 3] += residual[body.offset + k];
+    if (!body.goesOn) mass = total[0] = total[1] = total[2] = 0;
+    for (int k = 0; k < 9; ++k) total[k / 3] += body.toWorld[k] * sum[k % 3];
+    mass += body.mass;
+    if (at + 1 == bodies.size() || !bodies[at + 1].goesOn) most = std::max(most, std::hypot(total[0], total[1], total[2]) / mass);
+    if (isRigid) {
+      double const torque = std::hypot(residual[body.offset + 3], residual[body.offset + 4], residual[body.offset + 5]);
+      most = std::max(most, torque / std::sqrt(double(body.mass) * body.leastMoment));
+    }
+  }
+  return T(most);
+}
+
+template <typename T>
 void SnleProblem<T>::UpdateObjective() {
   MOCHI_PROFILE_SCOPE();
   UpdateObjResDRes({.assemObj = true, .assemRes = false, .assemDRes = false});
@@ -134,6 +157,12 @@ void SnleProblem<T>::UpdateObjResDRes(AssemblyParams const& params) {
   auto lazyParams(params);
   lazyParams.assemObj &= _dirtyObj;
   lazyParams.assemRes &= _dirtyRes;
+  if (lazyParams.assemRes && !lazyParams.assemDRes && _matrixWithNextResidual.assemDRes) {
+    lazyParams.assemDRes = _isMatrixCurrent = true;
+    lazyParams.psdDRes = _matrixWithNextResidual.psdDRes;
+    lazyParams.fittedSaturationHessian = _matrixWithNextResidual.fittedSaturationHessian;
+  }
+  _matrixWithNextResidual.assemDRes = false;
 
   if (lazyParams.assemObj || lazyParams.assemRes || lazyParams.assemDRes) {
     _functions.assemble(*this, lazyParams);
@@ -169,6 +198,7 @@ void SnleProblem<T>::OnPostNewSolution() {
   // up-to-date as long as it matches the per-actor dresiduals. Therefore _dirtyFullDRes is
   // unchanged.
   _dirtyAssembly = _dirtyObj = _dirtyRes = true;
+  _isMatrixCurrent = false;
   trustMargin = kInf;
 }
 
@@ -183,6 +213,7 @@ void SnleProblem<T>::OnPostNewIncrement() {
   // up-to-date as long as it matches the per-actor dresiduals. Therefore _dirtyFullDRes is
   // unchanged.
   _dirtyAssembly = _dirtyObj = _dirtyRes = true;
+  _isMatrixCurrent = false;
   trustMargin = kInf;
 }
 

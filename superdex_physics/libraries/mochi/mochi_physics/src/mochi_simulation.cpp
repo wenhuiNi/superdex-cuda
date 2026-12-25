@@ -15,7 +15,7 @@
  */
 
 // Modified by superdex-cuda: islands too small to gain from the GPU keep to the CPU when the fused
-// conjugate gradient is asked for.
+// conjugate gradient is asked for; hands stepEnergyTol, unbalancedTol and twoLevelTol to the solvers.
 
 #include "mochi_simulation.h"
 
@@ -60,6 +60,8 @@ void mochi::GetIslandNewtonParams(
   outNewtonParams.absTolRes = simParams.nonLinearSolver.absTol;
   outNewtonParams.relTolRes = simParams.nonLinearSolver.relTol;
   outNewtonParams.solRelTol = simParams.nonLinearSolver.relStepTol;
+  outNewtonParams.stepEnergyTol = simParams.nonLinearSolver.stepEnergyTol;
+  outNewtonParams.unbalancedTol = simParams.nonLinearSolver.unbalancedTol;
   outNewtonParams.stopIfNoImprovement = simParams.nonLinearSolver.stopIfNoImprovement;
 
   // Retries
@@ -128,6 +130,7 @@ void mochi::GetIslandNewtonParams(
   outNewtonParams.lParams.relDivTol = simParams.linearSolver.relDivTol;
   outNewtonParams.lParams.restartSize = simParams.linearSolver.restartSize;
   outNewtonParams.lParams.abortIfNotSpd = simParams.linearSolver.abortIfNotSpd;
+  outNewtonParams.lParams.twoLevelTol = simParams.linearSolver.twoLevelTol;
   outNewtonParams.lParams.verbosity = simParams.linearSolver.verbosity;
 
   // superdex-cuda: an island of a few rigid bodies is solved faster on the CPU than it is uploaded.

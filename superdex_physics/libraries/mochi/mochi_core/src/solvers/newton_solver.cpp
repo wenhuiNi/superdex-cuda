@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+// Modified by superdex-cuda: NonLinearSolverParams::stepEnergyTol and unbalancedTol.
+
 #include <mochi_core/solvers/newton_solver.h>
 
 #include <mochi_core/linear_algebra/krylov/preconditioner_utils.h>
@@ -740,6 +742,10 @@ NewtonSolverStatus<T> NewtonSolver<T>::Solve(Problem& problem) {
   // this solve.
   auto fittedSaturationHessian = _params.fittedSaturationHessian;
   T linearResidualNorm = {}; // Expressed in the norm used to monitor linear solver convergence
+  // superdex-cuda: with stepEnergyTol it is known after a step whether another one follows, so the matrix
+  // is assembled together with the residual.
+  bool const useStepEnergy = _params.stepEnergyTol > 0_r && _params.dResidualAssemblyPeriod == 1;
+  bool isLastStep = false;
   while (true) {
     MOCHI_PROFILE_SCOPE_N("SolverIteration");
     bool const isFirstIter = (status.numIterDone == 0);
@@ -774,7 +780,10 @@ NewtonSolverStatus<T> NewtonSolver<T>::Solve(Problem& problem) {
       AssemblyParams assemblyParams;
       assemblyParams.assemObj = LineSearchUsesMerit(_params.lineSearch.type);
       assemblyParams.assemRes = true;
-      assemblyParams.assemDRes = isFirstIter;
+      bool const isMatrixCurrent = !isFirstIter && problem.IsMatrixCurrent();
+      assemblyParams.assemDRes = isFirstIter ||
+          (useStepEnergy && !isLastStep && !isMatrixCurrent && status.improvedInLastIter &&
+           status.numIterDone < _params.maxIter);
       assemblyParams.psdDRes = projectPsd;
       assemblyParams.fittedSaturationHessian = fittedSaturationHessian;
       problem.UpdateObjResDRes(assemblyParams);
@@ -790,7 +799,7 @@ NewtonSolverStatus<T> NewtonSolver<T>::Solve(Problem& problem) {
         }
       }
       status.resNorm = problem.GetResidual().Norm();
-      if (assemblyParams.assemDRes) {
+      if (assemblyParams.assemDRes || isMatrixCurrent) {
         status.itersSinceDResidualAssembly = 0;
       }
       if (assemblyParams.assemObj) {
@@ -825,6 +834,14 @@ NewtonSolverStatus<T> NewtonSolver<T>::Solve(Problem& problem) {
 
     // Check stop criteria.
     if (IsSolverDone(_stopCriteria, initialSolution, problem, status)) {
+      return status;
+    }
+    if (isLastStep && _params.unbalancedTol > 0_r && status.numIterDone < _params.maxIter) {
+      isLastStep = problem.UnbalancedAcceleration() <= _params.unbalancedTol;
+    }
+    if (isLastStep) {
+      status.convergence = ConvergenceStatus::Converged;
+      status.stopReasonStr = "dx A dx <= stepEnergyTol";
       return status;
     }
 
@@ -919,6 +936,7 @@ NewtonSolverStatus<T> NewtonSolver<T>::Solve(Problem& problem) {
         //   Newton-Raphson iterate, and try Newton-Raphson iteration again using other tricks such
         //   as SPD projection.
         dxStep = -dxSolve;
+        T const stepEnergy = useStepEnergy ? problem.GetResidual().Dot(dxSolve) : T{-1};
         if (MOCHI_ASSERT_VERBOSE_ENABLED && isLastTry &&
             LineSearchUsesMerit(_params.lineSearch.type) &&
             !(problem.GetResidual().Dot(dxStep) <= 0)) { // Uphill or NaN
@@ -926,12 +944,17 @@ NewtonSolverStatus<T> NewtonSolver<T>::Solve(Problem& problem) {
               "\nA Newton step doesn't go downhill, so line searches that test the merit can fail "
               "on it. Use PsdProjectionMode::Always or LineSearchType::ResidualNorm.");
         }
+        isLastStep = stepEnergy >= 0 && stepEnergy <= _params.stepEnergyTol;
+        if (useStepEnergy && !isLastStep && status.numIterDone < _params.maxIter) {
+          problem.AssembleMatrixWithNextResidual(projectPsd, fittedSaturationHessian);
+        }
         status.improvedInLastIter = TakeStep(
             problem,
             status,
             /*takeFinalLsStepIfNoImprovement*/ isLastTry,
             fittedSaturationHessian);
         retry = !status.improvedInLastIter;
+        isLastStep &= !retry;
       }
 
       if (retry) { // The Newton-Raphson step was not successful.

@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+// Modified by superdex-cuda: ActorPreconditionerInfo says where the actor's nodes lie in world space and which actor it is.
+
 #pragma once
 
 #include <mochi_core/linear_algebra/actor_pseudo_matrix.h>
@@ -29,7 +31,9 @@
 #include <mochi_core/utils/task_scheduler.h>
 
 #include <algorithm>
+#include <array>
 #include <climits>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -210,6 +214,11 @@ struct ActorPreconditionerInfo {
   std::reference_wrapper<std::unique_ptr<ActorPreconditioner<T>>> preconditioner;
   std::optional<PreconditionerType> type; // Auto-selected if empty.
   NodePositionsView<T> nodePositions; // Empty if the actor provides none.
+  // superdex-cuda: the rotation (by rows) and then the shift that take these positions to world space.
+  std::array<T, 12> toWorld = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+  // superdex-cuda: a number that no other actor of any scene has. With 0 the island gets no coarse level,
+  // which is kept from one solve to the next under these numbers.
+  std::uint64_t identity = 0;
 };
 
 /**

@@ -48,10 +48,14 @@ TEST(CudaFusedIsland, AsksForTheFusedSolverOnlyWithBlockJacobi) {
 
 #include "cuda_fused_test_helpers.h"
 
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <random>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -270,6 +274,35 @@ struct Island {
   }
 };
 
+// What the actors of the island say about their nodes. The soft bodies are grids with unit spacing, each
+// in a frame of its own.
+struct ActorInfos {
+  std::array<std::unique_ptr<ActorPreconditioner<float>>, 4> none;
+  std::vector<float> reference, still;
+  std::vector<ActorPreconditionerInfo<float>> list;
+
+  explicit ActorInfos(std::uint64_t firstIdentity) {
+    for (int k = 0; k < 64; ++k) {
+      reference.insert(reference.end(), {float(k / 16), float(k / 4 % 4), float(k % 4)});
+    }
+    for (int k = 0; k < 27; ++k) {
+      reference.insert(reference.end(), {float(k / 9), float(k / 3 % 3), float(k % 3)});
+    }
+    still.assign(reference.size(), 0.f);
+    int constexpr kOffsets[4] = {Island::kSoftA, Island::kSoftB, Island::kJoints, Island::kRigid};
+    for (int a = 0; a < 4; ++a) {
+      ActorPreconditionerInfo<float> info{.offset = kOffsets[a], .preconditioner = none[a]};
+      info.identity = firstIdentity + a;
+      if (a < 2) {
+        size_t const from = a == 0 ? 0 : 192, count = a == 0 ? 192 : 81;
+        info.nodePositions = {{reference.data() + from, count}, {still.data() + from, count}};
+        info.toWorld = {0, -1, 0, 1, 0, 0, 0, 0, 1, 10.f * a, 0, 0}; // a quarter turn about z
+      }
+      list.push_back(info);
+    }
+  }
+};
+
 KrylovSolverParams FusedParams() {
   KrylovSolverParams params;
   params.solverType = LinearSolverType::CudaCG;
@@ -278,9 +311,12 @@ KrylovSolverParams FusedParams() {
   return params;
 }
 
-// Returns how many matrices went each way: as blocks, as a scalar matrix of whole blocks, regrouped.
-std::array<long, 3> SolveAndCheck(Island& island) {
-  IslandOperators<float> const ops(island.actors, island.interactions, {});
+// Solves for a random right-hand side and compares with the reference.
+krylov::FusedPcgTimes SolveAndCheck(
+    Island& island,
+    std::vector<ActorPreconditionerInfo<float>> const& infos = {},
+    KrylovSolverParams const& params = FusedParams()) {
+  IslandOperators<float> const ops(island.actors, island.interactions, infos);
   EXPECT_EQ(Island::kRows, ops.Rows());
 
   // The test's dense matrix is the operator.
@@ -300,7 +336,7 @@ std::array<long, 3> SolveAndCheck(Island& island) {
   }
   krylov::SetFusedProfile(true);
   krylov::TakeFusedTimes(true);
-  auto const status = details::SolveIslandFused(ops, b.data(), x.data(), FusedParams());
+  auto const status = details::SolveIslandFused(ops, b.data(), x.data(), params);
   auto const times = krylov::TakeFusedTimes(true);
   krylov::SetFusedProfile(false);
 
@@ -317,7 +353,7 @@ std::array<long, 3> SolveAndCheck(Island& island) {
   EXPECT_LT(std::sqrt(dd / xx), 1e-3);
   EXPECT_EQ(1, times.solves);
   EXPECT_EQ(96, times.rows); // 64 + 27 nodes, 7 joints in 3 rows, 6 numbers of the rigid body in 2
-  return {times.kindCount[0], times.kindCount[1], times.kindCount[2]};
+  return times;
 }
 
 } // namespace
@@ -327,10 +363,10 @@ TEST(CudaFusedIsland, SolvesAnIslandOfEveryKindOfMatrix) {
     GTEST_SKIP() << "no CUDA device";
   }
   Island island;
-  auto const kinds = SolveAndCheck(island);
-  EXPECT_EQ(3, kinds[0]); // soft body A and the two contact matrices
-  EXPECT_EQ(2, kinds[1]); // soft body B and what it hands over on top
-  EXPECT_EQ(6, kinds[2]); // joints, rigid body and their four interaction matrices
+  auto const times = SolveAndCheck(island);
+  EXPECT_EQ(3, times.kindCount[0]); // soft body A and the two contact matrices
+  EXPECT_EQ(2, times.kindCount[1]); // soft body B and what it hands over on top
+  EXPECT_EQ(6, times.kindCount[2]); // joints, rigid body and their four interaction matrices
 }
 
 TEST(CudaFusedIsland, RegroupsAScalarMatrixThatIsNotWholeBlocks) {
@@ -338,10 +374,83 @@ TEST(CudaFusedIsland, RegroupsAScalarMatrixThatIsNotWholeBlocks) {
     GTEST_SKIP() << "no CUDA device";
   }
   Island island(false);
-  auto const kinds = SolveAndCheck(island);
-  EXPECT_EQ(3, kinds[0]);
-  EXPECT_EQ(1, kinds[1]);
-  EXPECT_EQ(7, kinds[2]);
+  auto const times = SolveAndCheck(island);
+  EXPECT_EQ(3, times.kindCount[0]);
+  EXPECT_EQ(1, times.kindCount[1]);
+  EXPECT_EQ(7, times.kindCount[2]);
+}
+
+TEST(CudaFusedIsland, GivesSoftBodiesACoarseLevelWhenAsked) {
+  if (!IsCudaAvailable()) {
+    GTEST_SKIP() << "no CUDA device";
+  }
+  Island island;
+  ActorInfos infos(100);
+  KrylovSolverParams params = FusedParams();
+  auto times = SolveAndCheck(island, infos.list, params);
+  EXPECT_EQ(0, times.coarseSolves); // not asked for
+  auto const plain = times.iterations;
+
+  params.twoLevelTol = 1e-5;
+  times = SolveAndCheck(island, infos.list, params);
+  EXPECT_EQ(1, times.coarseSolves);
+  EXPECT_EQ(1, times.builds);
+  EXPECT_LT(times.iterations, plain);
+  times = SolveAndCheck(island, infos.list, params);
+  EXPECT_EQ(1, times.coarseSolves);
+  EXPECT_EQ(0, times.builds); // the preconditioner is still there
+
+  // Other actors, even of the same sizes, get a preconditioner of their own.
+  times = SolveAndCheck(island, ActorInfos(200).list, params);
+  EXPECT_EQ(1, times.builds);
+
+  // Without places, without names, or with a place for only some of the rows: block Jacobi.
+  EXPECT_EQ(0, SolveAndCheck(island, {}, params).coarseSolves);
+  ActorInfos nameless(300);
+  nameless.list[3].identity = 0;
+  EXPECT_EQ(0, SolveAndCheck(island, nameless.list, params).coarseSolves);
+  ActorInfos placeless(400);
+  placeless.list[0].nodePositions = {}, placeless.list[1].nodePositions = {};
+  EXPECT_EQ(0, SolveAndCheck(island, placeless.list, params).coarseSolves);
+}
+
+// Several scenes at once, and more islands than preconditioners are kept.
+TEST(CudaFusedIsland, KeepsCoarseLevelsApartAmongThreads) {
+  if (!IsCudaAvailable()) {
+    GTEST_SKIP() << "no CUDA device";
+  }
+  int constexpr kThreads = 6, kIslands = 40;
+  Island const island;
+  std::vector<float> b(Island::kRows);
+  for (int k = 0; k < Island::kRows; ++k) {
+    b[k] = float(k % 7) - 3;
+  }
+  std::vector<double> const reference = island.Solve(b);
+  KrylovSolverParams params = FusedParams();
+  params.twoLevelTol = 1e-5;
+  std::vector<double> worst(kThreads, 0);
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t] {
+      for (int k = 0; k < kIslands; ++k) {
+        ActorInfos const infos(1000 + 10 * ((k + t) % kIslands)); // at times the same island as another thread
+        IslandOperators<float> const ops(island.actors, island.interactions, infos.list);
+        std::vector<float> x(Island::kRows, 0.f);
+        auto const status = details::SolveIslandFused(ops, b.data(), x.data(), params);
+        double dd = 0, xx = 0;
+        for (int r = 0; r < Island::kRows; ++r) {
+          dd += (x[r] - reference[r]) * (x[r] - reference[r]), xx += reference[r] * reference[r];
+        }
+        worst[t] = std::max(worst[t], status ? std::sqrt(dd / xx) : 1.0);
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  for (double const w : worst) {
+    EXPECT_LT(w, 1e-3);
+  }
 }
 
 #endif // MOCHI_USE_CUDA

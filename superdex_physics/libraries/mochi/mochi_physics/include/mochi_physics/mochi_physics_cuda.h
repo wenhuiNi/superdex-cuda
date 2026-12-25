@@ -28,6 +28,11 @@ struct CudaSolveProfile {
   /// Milliseconds spent on gathering the matrices of the islands, filling the upload buffers,
   /// uploading, and solving (upload and iterations together).
   double gatherMs = 0, fillMs = 0, uploadMs = 0, solveMs = 0;
+  /// Of the solves with a coarse level (LinearSolverParams::twoLevelTol): their number, how often its
+  /// preconditioner was computed anew, and the milliseconds spent on cutting soft bodies into patches
+  /// (part of gatherMs), on computing the preconditioner and on iterating (parts of solveMs).
+  long coarseSolves = 0, builds = 0;
+  double layoutMs = 0, buildMs = 0, iterateMs = 0;
   /// How the matrices of the islands were taken: as block matrices, as scalar matrices of whole 3x3
   /// blocks, or entry by entry. The number of matrices, their blocks, and the milliseconds of gatherMs.
   long kindMatrices[3] = {}, kindBlocks[3] = {};

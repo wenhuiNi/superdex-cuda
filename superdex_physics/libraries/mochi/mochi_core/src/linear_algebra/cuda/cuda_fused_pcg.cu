@@ -329,7 +329,16 @@ FusedPcgStatus Judge(Sums const* sums, int from, int to, Problem const& q, Fused
   return out;
 }
 
+double MicrosecondsSince(std::chrono::steady_clock::time_point began) {
+  return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - began).count();
+}
+
 } // namespace
+} // namespace mochi::krylov
+
+#include "cuda_two_level.cuh"
+
+namespace mochi::krylov {
 
 struct FusedPcgSystem::Context {
   static constexpr int kBurst = 24;
@@ -338,6 +347,7 @@ struct FusedPcgSystem::Context {
   Buffer<int> ptr, idx;
   Buffer<float> val, rhs, x, work;
   Buffer<Sums> sums;
+  Buffer<TwoLevelResult> result;
 
   Context() {
     FUSED_PCG_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -360,6 +370,8 @@ void AddFusedTimes(FusedPcgTimes const& more) {
   FusedPcgTimes& t = Times();
   t.gatherUs += more.gatherUs, t.fillUs += more.fillUs, t.uploadUs += more.uploadUs, t.solveUs += more.solveUs;
   t.solves += more.solves, t.rows += more.rows, t.blocks += more.blocks, t.iterations += more.iterations;
+  t.coarseSolves += more.coarseSolves, t.builds += more.builds;
+  t.layoutUs += more.layoutUs, t.buildUs += more.buildUs, t.iterateUs += more.iterateUs;
   for (int k = 0; k < 3; ++k) {
     t.kindUs[k] += more.kindUs[k], t.kindCount[k] += more.kindCount[k], t.kindEntries[k] += more.kindEntries[k];
   }
@@ -435,6 +447,9 @@ FusedPcgStatus CudaFusedPCG(
 FusedPcgStatus FusedPcgSystem::Solve(float* x, FusedPcgParams const& params) {
   Context& c = *_context;
   int const n = blockRows, maxIter = params.maxIter;
+  if (twoLevel) {
+    if (auto const status = SolveTwoLevel(x, params)) return *status;
+  }
   c.sums.Reserve(maxIter + 1);
   auto const began = std::chrono::steady_clock::now();
   c.ptr.Send(n + 1, c.stream), c.idx.Send(blocks, c.stream);
@@ -443,7 +458,7 @@ FusedPcgStatus FusedPcgSystem::Solve(float* x, FusedPcgParams const& params) {
   if (FusedProfile()) {
     FUSED_PCG_CHECK(cudaStreamSynchronize(c.stream));
     FusedPcgTimes t;
-    t.uploadUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - began).count();
+    t.uploadUs = MicrosecondsSince(began);
     t.solves = 1, t.rows = n, t.blocks = blocks;
     AddFusedTimes(t);
   }
@@ -522,6 +537,140 @@ FusedPcgStatus FusedPcgSystem::Solve(float* x, FusedPcgParams const& params) {
   FUSED_PCG_CHECK(cudaStreamSynchronize(c.stream));
   std::memcpy(x, c.x.host, 3 * size_t(n) * sizeof(float));
   return out;
+}
+
+int MostPatches() {
+  static int const count = [] {
+    int device = 0, sms = 0;
+    FUSED_PCG_CHECK(cudaGetDevice(&device));
+    FUSED_PCG_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+    return std::min(sms, kMostGroups);
+  }();
+  return count;
+}
+
+struct TwoLevelMemory {
+  // On the GPU only.
+  struct Numbers {
+    float* at = nullptr;
+    size_t size = 0;
+    void Reserve(size_t n) {
+      if (n <= size) return;
+      if (at) FUSED_PCG_CHECK(cudaFree(at));
+      FUSED_PCG_CHECK(cudaMalloc((void**)&at, n * sizeof(float)));
+      size = n;
+    }
+  };
+  Buffer<int> tables;
+  Buffer<float> modes;
+  Numbers patch, coarse, pivots, sums, down;
+  bool hasTables = false;
+};
+
+void TwoLevelRelease::operator()(TwoLevelMemory* memory) const {
+  auto const release = [](auto& buffer) {
+    if (buffer.size == 0) return;
+    FUSED_PCG_CHECK(cudaFree(buffer.device));
+    FUSED_PCG_CHECK(cudaFreeHost(buffer.host));
+  };
+  release(memory->tables), release(memory->modes);
+  for (auto* numbers : {&memory->patch, &memory->coarse, &memory->pivots, &memory->sums, &memory->down}) {
+    if (numbers->at) FUSED_PCG_CHECK(cudaFree(numbers->at));
+  }
+  delete memory;
+}
+
+std::optional<FusedPcgStatus> FusedPcgSystem::SolveTwoLevel(float* x, FusedPcgParams const& params) {
+  Context& c = *_context;
+  PatchLayout const& layout = twoLevel->layout;
+  int const n = blockRows, groups = layout.groups, nd = 6 * layout.centres;
+  int mostEntries = 0, floats[2] = {}; // shared memory without and with a copy of the matrix's values
+  for (int g = 0; g < groups; ++g) {
+    int const rows = layout.start[g + 1] - layout.start[g], entries = rowPtr[layout.start[g + 1]] - rowPtr[layout.start[g]];
+    mostEntries = std::max(mostEntries, entries);
+    for (int copy = 0; copy < 2; ++copy) {
+      floats[copy] = std::max(floats[copy], SolveFloats(rows, entries, layout.centres, layout.share, layout.centre[2 * g + 1] >= 0, copy == 1));
+    }
+  }
+  bool const copyValues = 4 * size_t(floats[1]) <= kGroupBytes;
+  size_t const solveBytes = 4 * size_t(floats[copyValues]), coarseBytes = 4 * size_t(CoarseFloats(mostEntries, layout.centres));
+  size_t const patchBytes = 4 * size_t(PatchFloats(layout.mostRows));
+  bool const fits = std::max({solveBytes, coarseBytes, patchBytes}) <= kGroupBytes && groups <= MostPatches() &&
+      3 * layout.mostRows <= 32 * kMostPatchTurns && nd <= kThreads;
+  if (!fits) return {};
+  static bool const ready = [] {
+    for (void const* kernel : {(void const*)InvertPatches, (void const*)InvertCoarse, (void const*)krylov::SolveTwoLevel}) {
+      FUSED_PCG_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kGroupBytes)));
+    }
+    return true;
+  }();
+  (void)ready;
+
+  auto const began = std::chrono::steady_clock::now();
+  if (!twoLevel->memory) twoLevel->memory.reset(new TwoLevelMemory);
+  TwoLevelMemory& memory = *twoLevel->memory;
+  int const patchSize = 3 * layout.mostRows * (3 * layout.mostRows + 1) / 2;
+  if (!memory.hasTables) {
+    memory.tables.Reserve(groups + 1 + groups + 2 * size_t(groups) + n + layout.centres), memory.modes.Reserve(18 * size_t(n));
+    int* to = memory.tables.host;
+    for (auto const* from : {&layout.start, &layout.soft, &layout.centre, &layout.rowCentre, &layout.owner}) to = std::copy(from->begin(), from->end(), to);
+    memory.tables.Send(to - memory.tables.host, c.stream);
+    memory.patch.Reserve(size_t(patchSize) * groups), memory.coarse.Reserve(size_t(nd) * nd);
+    memory.pivots.Reserve(size_t(6 * nd) * (layout.centres + groups));
+    memory.sums.Reserve(3 * kSumPlaces), memory.down.Reserve(12 * size_t(groups));
+    memory.hasTables = true;
+  }
+  c.result.Reserve(1);
+  c.ptr.Send(n + 1, c.stream), c.idx.Send(blocks, c.stream);
+  c.val.Send(9 * size_t(blocks), c.stream), c.rhs.Send(3 * n, c.stream);
+
+  TwoLevelProblem q{};
+  q.n = n, q.groups = groups, q.centres = layout.centres, q.share = layout.share;
+  q.ptr = c.ptr.device, q.idx = c.idx.device, q.val = c.val.device, q.b = c.rhs.device;
+  q.start = memory.tables.device, q.soft = q.start + groups + 1, q.centre = q.soft + groups;
+  q.rowCentre = q.centre + 2 * groups, q.owner = q.rowCentre + n;
+  q.modes = memory.modes.device, q.patch = memory.patch.at, q.patchSize = patchSize;
+  q.coarse = memory.coarse.at, q.pivots = memory.pivots.at, q.sums = memory.sums.at, q.down = memory.down.at;
+  q.z = c.work.device, q.x = c.x.device, q.result = c.result.device;
+  q.tolerance = float(params.energyTol), q.absolute = float(params.absTol * params.absTol);
+  q.maxIter = params.maxIter, q.copyValues = copyValues;
+  void* args[] = {&q};
+  FusedPcgTimes t;
+  bool const profile = FusedProfile();
+  if (profile) {
+    FUSED_PCG_CHECK(cudaStreamSynchronize(c.stream));
+    t.uploadUs = MicrosecondsSince(began), t.solves = t.coarseSolves = 1, t.rows = n, t.blocks = blocks;
+  }
+  if (!twoLevel->modes.empty()) {
+    auto const buildBegan = std::chrono::steady_clock::now();
+    std::copy(twoLevel->modes.begin(), twoLevel->modes.end(), memory.modes.host);
+    memory.modes.Send(18 * size_t(n), c.stream);
+    FUSED_PCG_CHECK(cudaLaunchKernel((void const*)InvertPatches, dim3(groups), dim3(kThreads), args, patchBytes, c.stream));
+    FUSED_PCG_CHECK(cudaLaunchCooperativeKernel((void const*)InvertCoarse, dim3(groups), dim3(kThreads), args, coarseBytes, c.stream));
+    twoLevel->modes.clear(), twoLevel->solves = twoLevel->fresh = twoLevel->excess = 0;
+    if (profile) {
+      FUSED_PCG_CHECK(cudaStreamSynchronize(c.stream));
+      t.buildUs = MicrosecondsSince(buildBegan), t.builds = 1;
+    }
+  }
+  auto const solveBegan = std::chrono::steady_clock::now();
+  FUSED_PCG_CHECK(cudaLaunchCooperativeKernel((void const*)krylov::SolveTwoLevel, dim3(groups), dim3(kThreads), args, solveBytes, c.stream));
+  FUSED_PCG_CHECK(cudaMemcpyAsync(c.result.host, c.result.device, sizeof(TwoLevelResult), cudaMemcpyDeviceToHost, c.stream));
+  FUSED_PCG_CHECK(cudaMemcpyAsync(c.x.host, c.x.device, 3 * size_t(n) * sizeof(float), cudaMemcpyDeviceToHost, c.stream));
+  FUSED_PCG_CHECK(cudaStreamSynchronize(c.stream));
+  if (profile) {
+    t.iterateUs = MicrosecondsSince(solveBegan);
+    AddFusedTimes(t);
+  }
+  TwoLevelResult const& result = *c.result.host;
+  twoLevel->Count(result.iterations, result.state == 2);
+  if (result.state == 2) return {}; // Solve goes on with the plain preconditioner
+  std::memcpy(x, c.x.host, 3 * size_t(n) * sizeof(float));
+  return FusedPcgStatus{
+      result.iterations,
+      std::sqrt(double(result.last)),
+      result.start > 0 ? std::sqrt(double(result.last) / result.start) : 0.0,
+      result.state == 1 ? 0 : 1};
 }
 
 } // namespace mochi::krylov

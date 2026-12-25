@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-// Modified by superdex-cuda: with the environment variable SDX_PROFILE set, every step prints its island
-// timings to stderr (see CUDA.md).
+// Modified by superdex-cuda: checks the solver parameters it adds, and with the environment variable
+// SDX_PROFILE set every step prints its island timings to stderr (see CUDA.md).
 
 #include "mochi_scene.h"
 
@@ -589,6 +589,11 @@ void SceneImpl::SetSolverParams(SolverParams const& params, Error& error) {
       IsFinite(params.linearSolver.relTol) && params.linearSolver.relTol >= 0_r,
       error,
       "Linear solver relative tolerance (LinearSolverParams::relTol) must be non-negative and finite.");
+  MOCHI_ERROR_IF_NOT( // superdex-cuda
+      IsFinite(params.linearSolver.twoLevelTol) && params.linearSolver.twoLevelTol >= 0_r &&
+          params.linearSolver.twoLevelTol < 1_r,
+      error,
+      "Tolerance of the coarse level (LinearSolverParams::twoLevelTol) must be in [0, 1).");
 
   MOCHI_ERROR_IF_NOT(
       params.nonLinearSolver.maxIter >= 1,
@@ -602,6 +607,14 @@ void SceneImpl::SetSolverParams(SolverParams const& params, Error& error) {
       IsFinite(params.nonLinearSolver.relTol) && params.nonLinearSolver.relTol >= 0_r,
       error,
       "Non-linear solver relative tolerance (NonLinearSolverParams::relTol) must be non-negative and finite.");
+  MOCHI_ERROR_IF_NOT( // superdex-cuda
+      IsFinite(params.nonLinearSolver.stepEnergyTol) && params.nonLinearSolver.stepEnergyTol >= 0_r,
+      error,
+      "Non-linear solver step energy tolerance (NonLinearSolverParams::stepEnergyTol) must be non-negative and finite.");
+  MOCHI_ERROR_IF_NOT( // superdex-cuda
+      IsFinite(params.nonLinearSolver.unbalancedTol) && params.nonLinearSolver.unbalancedTol >= 0_r,
+      error,
+      "Non-linear solver tolerance on unbalanced bodies (NonLinearSolverParams::unbalancedTol) must be non-negative and finite.");
   if (params.nonLinearSolver.lineSearchType != LineSearchType::None) {
     MOCHI_ERROR_IF_NOT(
         params.nonLinearSolver.lineSearchMaxIter >= 1,
@@ -867,6 +880,14 @@ void SceneImpl::Step(double timeStepSec) {
             fused.kindCount[0], fused.kindCount[1], fused.kindCount[2],
             fused.kindEntries[0], fused.kindEntries[1], fused.kindEntries[2],
             1e-3 * fused.kindUs[0], 1e-3 * fused.kindUs[1], 1e-3 * fused.kindUs[2]);
+        std::fprintf(
+            stderr,
+            "SDXT %ld %ld %.4f %.4f %.4f\n",
+            fused.coarseSolves,
+            fused.builds,
+            1e-3 * fused.layoutUs,
+            1e-3 * fused.buildUs,
+            1e-3 * fused.iterateUs);
 #endif
       }
 

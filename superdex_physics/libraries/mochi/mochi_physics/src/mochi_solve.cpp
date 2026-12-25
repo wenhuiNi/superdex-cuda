@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+// Modified by superdex-cuda: tells the linear solver where the nodes of soft bodies lie in world space, and
+// the non-linear solver which bodies move freely (NonLinearSolverParams::unbalancedTol).
+
 #include "mochi_solve.h"
 
 #include "mochi_actor_convergence.h"
@@ -61,6 +64,20 @@
 #include <vector>
 
 using namespace mochi;
+
+// superdex-cuda: the rotation of a transform, by rows.
+static std::array<real, 9> RotationByRows(TransformRT const& transform) {
+  std::array<real, 9> out;
+  for (int k = 0; k < 3; ++k) {
+    Real3 unit{};
+    unit[k] = 1_r;
+    Real3 const column = transform.TransformDirection(unit);
+    for (int row = 0; row < 3; ++row) {
+      out[3 * row + k] = column[row];
+    }
+  }
+  return out;
+}
 
 void mochi::GetSolutions(
     ColumnVectorView<real> outSolutions,
@@ -571,6 +588,7 @@ static void GatherSnleDataFromActors(
         outProblem.actorMatrices.emplace_back(dofOffset, &dRes);
 
         NodePositionsView<real> nodePositions;
+        std::array<real, 12> toWorld = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}; // superdex-cuda
         if (!useReduced &&
             ecs::HasAll<CSimplicialMesh, CDisplacementSlice<real, TimeStep::StageStart>>(
                 reg, actor)) {
@@ -581,6 +599,13 @@ static void GatherSnleDataFromActors(
           nodePositions = {
               .reference = Flatten(simplicial.mesh->GetNodeCoordinates()),
               .displacement = stageStartDispl.value.GetConstSpan()};
+          if (auto const* root = reg.try_get<CRootTransform const>(actor)) {
+            auto const turn = RotationByRows(root->worldFromLocal);
+            std::copy(turn.begin(), turn.end(), toWorld.begin());
+            for (int k = 0; k < 3; ++k) {
+              toWorld[9 + k] = root->worldFromLocal.GetTranslation()[k];
+            }
+          }
         }
         MOCHI_ASSERT_VERBOSE(
             (useReduced || !nodePositions.reference.empty() ||
@@ -590,7 +615,9 @@ static void GatherSnleDataFromActors(
             {.offset = dofOffset,
              .preconditioner = actorSnle->GetActivePreconditioner(),
              .type = GetActorPreconditionerType(reg, island, actor),
-             .nodePositions = nodePositions});
+             .nodePositions = nodePositions,
+             .toWorld = toWorld,
+             .identity = GetActorHandle(actor, GetSceneHandle(reg)).value});
       }
     }
   };
@@ -1299,6 +1326,61 @@ TimeIntegratorParams const& mochi::solver::GetIslandTimeIntegratorParams(
   return GetTimeIntegratorParams(method);
 }
 
+// superdex-cuda: the bodies whose forces SnleProblem::UnbalancedAcceleration adds up.
+static std::vector<SnleProblem<real>::Body> GetFreeBodies(
+    entt::registry& reg,
+    Span<entt::entity const> actors) {
+  std::vector<SnleProblem<real>::Body> bodies;
+  entt::entity before = entt::null; // the compound of the last body added, if that one is not rigid
+  for (auto const actor : actors) {
+    int const rows = ecs::Get<CActorDofInfo const>(reg, actor).dofsSize;
+    if (rows == 0 || rows % 3 != 0 ||
+        ecs::HasAny<TagStaticActor, TagArticulatedLinkActor>(reg, actor)) {
+      continue;
+    }
+    int const offset = ecs::Get<CDofOffset const>(reg, actor).dofsOffset;
+    // A rigid body, or several on one free joint.
+    if (ecs::Has<TagRigidActor>(reg, actor) ||
+        (rows == 6 && ecs::Has<TagArticulatedActor>(reg, actor))) {
+      real mass = 0_r, least = 0_r;
+      auto const add = [&](entt::entity part) {
+        auto const& inertia = ecs::Get<CRigidBodyInertia const>(reg, part);
+        auto const& moment = inertia.GetMomentOfInertiaLocal();
+        mass += inertia.GetMass();
+        least += Min(moment[0][0], moment[1][1], moment[2][2]);
+      };
+      if (ecs::Has<TagRigidActor>(reg, actor)) {
+        add(actor);
+      } else {
+        for (auto const link : ecs::Get<CGroupMembers const>(reg, actor).actors) {
+          add(link);
+        }
+      }
+      if (rows == 6 && mass > 0_r && least > 0_r) {
+        bodies.push_back({offset, rows, mass, least});
+        before = entt::null;
+      }
+    } else if (ecs::HasAny<TagSoftActor, TagShellActor>(reg, actor)) {
+      real const mass = ecs::Has<TagSoftActor>(reg, actor) ? soft::GetActorMass(reg, actor)
+                                                           : shell::GetActorMass(reg, actor);
+      if (!(mass > 0_r)) {
+        continue;
+      }
+      auto const* member = ecs::TryGet<CGroupMemberInfo const>(reg, actor);
+      entt::entity const group = member && !ecs::Has<CIslandMembers>(reg, member->group)
+          ? member->group
+          : entt::entity{entt::null};
+      auto& body = bodies.emplace_back(SnleProblem<real>::Body{offset, rows, mass});
+      body.goesOn = group != entt::null && group == before;
+      before = group;
+      if (auto const* root = reg.try_get<CRootTransform const>(actor)) {
+        body.toWorld = RotationByRows(root->worldFromLocal);
+      }
+    }
+  }
+  return bodies;
+}
+
 // Builds the island's SnleProblem, gathers the initial solution from the actors, and applies
 // Dirichlet boundary conditions. The assembly callback is always set. When @p withSolve is true,
 // the solve-time callbacks (onPostNewSolution, onPostNewIncrement) are also added.
@@ -1331,6 +1413,10 @@ static SnleProblem<real> InitIslandProblem(
   // SNLE Problem
   // -----------------------------------------------------------------------
   SnleProblem<real> problem(numDofs, solutionSize, std::move(functions));
+
+  if (withSolve && reg.ctx<CSimulationParams const>().nonLinearSolver.unbalancedTol > 0_r) {
+    problem.bodies = GetFreeBodies(reg, descendants.actors);
+  }
 
   // Gather initial solution
   GetSolutions(problem.solution, reg, descendants.actors, 0);

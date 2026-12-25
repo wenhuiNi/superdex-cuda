@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+// Modified by superdex-cuda: stepEnergyTol and unbalancedTol.
+
 #pragma once
 
 // PLEASE DO NOT ADD OTHER INCLUDES HERE. This header is included in the mochi_physics public API.
@@ -388,6 +390,32 @@ struct NonLinearSolverParams {
    */
   real relStepTol = kDefaultRelStepTol;
 
+  /**
+   * @brief Added by superdex-cuda: ends the iterations of an island after a step whose energy dx A dx [J],
+   * with the system matrix A, is this small. 0 disables it.
+   *
+   * @note Each further iteration changes the result by less than the last one did, and the energy says by
+   * how much. The residual does not: one contact point that opens or closes can keep it large.
+   * @note Applies with @ref dResidualAssemblyPeriod 1. @ref maxIter still limits the iterations.
+   *
+   * @see unbalancedTol
+   */
+  real stepEnergyTol = 0_r;
+
+  /**
+   * @brief Added by superdex-cuda: goes on after such a step while the forces on a body do not add up to its
+   * inertia, to within this acceleration [m/s^2]. 0 disables it.
+   *
+   * @note A body that is about to slide takes a tiny step at first, because the friction still counts as
+   * stiff, so the energy of that step does not show what is missing. Without this check bodies start to
+   * slide too late.
+   * @note Checks free rigid bodies, articulations of one free joint, soft bodies and shells, each as a whole.
+   * The soft bodies and shells of one compound count as one body.
+   *
+   * @see stepEnergyTol
+   */
+  real unbalancedTol = 0_r;
+
   /** @brief Stop the solve if the line search figure of merit does not improve from the previous
    * iteration. */
   bool stopIfNoImprovement = false;
@@ -488,6 +516,8 @@ struct NonLinearSolverParams {
   MOCHI_FIELD(absTol)
   MOCHI_FIELD(relTol)
   MOCHI_FIELD(relStepTol)
+  MOCHI_FIELD(stepEnergyTol)
+  MOCHI_FIELD(unbalancedTol)
   MOCHI_FIELD(stopIfNoImprovement)
   MOCHI_FIELD(psdProjMode)
   MOCHI_FIELD(explosionControl)

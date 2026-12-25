@@ -49,6 +49,18 @@ def cube_mesh(cells: int, side: float, centre=(0.0, 0.0, 0.0)):
     return points.astype(np_real).ravel(), tets.astype(np.int32).ravel()
 
 
+def choose_solver(scene, solver_type=None, **settings):
+    """Sets the linear solver, with the block-Jacobi preconditioner, and any parameter by its name."""
+    params = scene.get_solver_params()
+    linear, non_linear = params.linear_solver, params.non_linear_solver
+    if solver_type is not None:
+        linear.solver_type, linear.preconditioner_type = solver_type, mochi.PreconditionerType.BLOCK_JACOBI
+    for name, value in settings.items():
+        setattr(linear if name == "two_level_tol" else non_linear, name, value)
+    params.linear_solver, params.non_linear_solver = linear, non_linear
+    scene.set_solver_params(params)
+
+
 class TestContactBulk(MochiTestBase):
     def _stacked_boxes(self):
         """Two boxes, one on the other, on the ground; both report their contact points."""
@@ -161,8 +173,69 @@ class TestContactBulk(MochiTestBase):
             mochi.bin_contact_grid(points.tobytes(), forces.tobytes(), pitch, nx, ny, *offset, bytes(nx * ny - 1))
 
 
+class TestStopRules(MochiTestBase):
+    """When the Newton iterations of a step end: ``step_energy_tol`` and ``unbalanced_tol``."""
+
+    def test_parameters(self):
+        scene = mochi.create_scene("My Scene")
+        self.addCleanup(mochi.destroy_scene, scene)
+        names = {"linear_solver": ["two_level_tol"], "non_linear_solver": ["step_energy_tol", "unbalanced_tol"]}
+        for group, members in names.items():
+            for name in members:
+                self.assertEqual(0, getattr(getattr(scene.get_solver_params(), group), name))
+                self.assertTrue(getattr(type(getattr(scene.get_solver_params(), group)), name).__doc__)
+                choose_solver(scene, **{name: 0.25})
+                self.assertEqual(0.25, getattr(getattr(scene.get_solver_params(), group), name))
+                for wrong in (-0.5, float("nan"), float("inf")):
+                    with self.assertRaises(mochi.Error):
+                        choose_solver(scene, **{name: wrong})
+                self.assertEqual(0.25, getattr(getattr(scene.get_solver_params(), group), name))
+        with self.assertRaises(mochi.Error):
+            choose_solver(scene, two_level_tol=1.0)
+
+    def _slide(self, **settings):
+        """A box on a slope that gets steeper by 5 degrees a second: at which angle it has slid 1 mm, and the
+        Newton iterations a step until then."""
+        friction = mochi.ContactParams()
+        friction.coulomb_friction_coefficient = 0.4  # holds up to 21.8 degrees
+        scene = mochi.create_scene("My Scene")
+        ground = mochi.RigidActorParams()
+        ground.shape = mochi.create_plane_shape(normal=[0, 0, 1], distance=0)
+        ground.is_static, ground.contact = True, friction
+        scene.create_rigid_actor(ground)
+        params = mochi.RigidActorParams()
+        params.shape = mochi.create_tet_mesh_shape(*cube_mesh(2, 0.1, (0.0, 0.0, 0.0505)))
+        params.density, params.contact = 100.0, friction
+        box = scene.create_rigid_actor(params)
+        choose_solver(scene, **settings)
+        start, iterations, angle = None, 0, None
+        for step in range(500):
+            angle = np.radians(15 + 5 * max(0, step - 60) / 120)
+            scene.set_gravity([9.81 * np.sin(angle), 0, -9.81 * np.cos(angle)])
+            scene.step(1 / 120)
+            iterations += scene.get_solver_stats().max_non_linear_iters
+            place = float(np.asarray(box.get_root_transform().translation, float)[0])
+            if step == 60:
+                start = place
+            elif step > 60 and place - start > 1e-3:
+                break
+        mochi.destroy_scene(scene)
+        return np.degrees(angle), iterations / (step + 1)
+
+    def test_a_box_slides_in_time(self):
+        exact, iterations = self._slide(max_iter=20)
+        # It takes a while to slide the millimetre.
+        self.assertTrue(21.8 < exact < 24)
+        # Measured: 22.7 degrees; 25.8 with the energy alone, and 23.1 with both.
+        late, _ = self._slide(max_iter=20, step_energy_tol=1e-5)
+        self.assertGreater(late - exact, 1.5)
+        in_time, fewer = self._slide(max_iter=20, step_energy_tol=1e-5, unbalanced_tol=0.1)
+        self.assertLess(abs(in_time - exact), 1)
+        self.assertLess(fewer, iterations)
+
+
 class TestCuda(MochiTestBase):
-    def _drop_cube(self, cells: int, solver, steps: int = 60):
+    def _drop_cube(self, cells: int, solver, steps: int = 60, **settings):
         """A soft cube dropped on the ground: how its nodes and its root have moved after ``steps`` steps."""
         scene = mochi.create_scene("My Scene")
         scene.set_gravity([0, 0, -9.8])
@@ -183,13 +256,7 @@ class TestCuda(MochiTestBase):
         params.material = material
         cube = scene.create_soft_actor(params)
 
-        solver_params = scene.get_solver_params()
-        linear = solver_params.linear_solver
-        linear.solver_type = solver
-        linear.preconditioner_type = mochi.PreconditionerType.BLOCK_JACOBI
-        solver_params.linear_solver = linear
-        scene.set_solver_params(solver_params)
-
+        choose_solver(scene, solver, **settings)
         for _i in range(steps):
             scene.step(1 / 240)
         # The displacements are those in the cube's own frame; its root holds the rest of its motion.
@@ -202,6 +269,8 @@ class TestCuda(MochiTestBase):
         self.assertIsInstance(mochi.is_cuda_available(), bool)
         profile = mochi.get_cuda_profile(clear=False)
         for key in ("solves", "block_rows", "blocks", "iterations", "gather_ms", "fill_ms", "upload_ms", "solve_ms"):
+            self.assertIn(key, profile)
+        for key in ("coarse_solves", "builds", "layout_ms", "build_ms", "iterate_ms"):
             self.assertIn(key, profile)
         for key in ("block", "scalar_blocks", "regrouped"):
             self.assertEqual({"matrices", "blocks", "ms"}, set(profile[key]))
@@ -218,11 +287,32 @@ class TestCuda(MochiTestBase):
         self.assertGreater(profile["solves"], 0)
         self.assertEqual(9**3 * profile["solves"], profile["block_rows"])
         self.assertGreater(profile["iterations"], 0)
+        self.assertEqual(0, profile["coarse_solves"])
         # The cube has sunk under its weight by more than a millimetre, and the same way on both.
         self.assertGreater(np.abs(on_cpu).max(), 1e-3)
         # Measured with CUDA 12.8 on an RTX 6000 Ada: 5e-9 m between the two.
         np.testing.assert_allclose(on_gpu, on_cpu, atol=1e-6)
         np.testing.assert_allclose(root_on_gpu, root_on_cpu, atol=1e-6)
+
+    @requires_cuda
+    def test_coarse_level_agrees_with_cpu_cg(self):
+        mochi.set_cuda_profile(True)
+        self.addCleanup(mochi.set_cuda_profile, False)
+        on_cpu, root_on_cpu = self._drop_cube(8, mochi.LinearSolverType.CG, max_iter=20)
+        mochi.get_cuda_profile()
+        on_gpu, root_on_gpu = self._drop_cube(8, mochi.LinearSolverType.CUDA_CG, max_iter=20, two_level_tol=1e-3)
+        profile = mochi.get_cuda_profile()
+        self.assertGreater(profile["coarse_solves"], 0)
+        self.assertEqual(profile["solves"], profile["coarse_solves"])
+        self.assertGreater(profile["builds"], 0)
+        self.assertLess(profile["builds"], profile["solves"])  # kept from one solve to the next
+        np.testing.assert_allclose(on_gpu, on_cpu, atol=1e-5)
+        np.testing.assert_allclose(root_on_gpu, root_on_cpu, atol=1e-5)
+
+        # The same scene gives the same bits, whatever was solved in between.
+        again, root_again = self._drop_cube(8, mochi.LinearSolverType.CUDA_CG, max_iter=20, two_level_tol=1e-3)
+        np.testing.assert_array_equal(on_gpu, again)
+        np.testing.assert_array_equal(root_on_gpu, root_again)
 
     @requires_cuda
     def test_small_islands_stay_on_the_cpu(self):

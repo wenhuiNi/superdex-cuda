@@ -20,6 +20,10 @@
 
 #pragma once
 
+#include <mochi_core/linear_algebra/cuda/cuda_two_level.h>
+
+#include <optional>
+
 namespace mochi::krylov {
 
 struct FusedPcgParams {
@@ -28,6 +32,9 @@ struct FusedPcgParams {
   bool abortIfNotSpd;
   /// False keeps to two kernels an iteration, which is also what systems too large for one launch get.
   bool singleLaunch = true;
+  /// With a two-level preconditioner: the relative error, in the energy norm, at which the solve ends.
+  /// It also ends when r M^-1 r, an energy as well, is absTol^2 or less.
+  double energyTol = 1e-2;
 };
 
 struct FusedPcgStatus {
@@ -50,14 +57,21 @@ class FusedPcgSystem {
   FusedPcgSystem& operator=(FusedPcgSystem const&) = delete;
 
   /// Starts from x = 0 with the 3x3 block-Jacobi preconditioner and stops on the norm of the
-  /// preconditioned residual like StatusPreconditionedResidualL2.
+  /// preconditioned residual like StatusPreconditionedResidualL2, unless ``twoLevel`` is set.
   FusedPcgStatus Solve(float* x, FusedPcgParams const& params);
 
   int const blockRows, blocks;
   int *rowPtr, *colIdx;
   float *values, *b;
 
+  /// A preconditioner with a coarse level in place of 3x3 block Jacobi. The block rows of the system then
+  /// have to be in the order of its layout. A solve that breaks down with it, or that does not fit, is
+  /// done with block Jacobi and that one's tolerances.
+  TwoLevel* twoLevel = nullptr;
+
  private:
+  std::optional<FusedPcgStatus> SolveTwoLevel(float* x, FusedPcgParams const& params);
+
   Context* _context = nullptr;
 };
 
@@ -70,6 +84,10 @@ FusedPcgStatus CudaFusedPCG(
 struct FusedPcgTimes {
   double gatherUs = 0, fillUs = 0, uploadUs = 0, solveUs = 0;
   long solves = 0, rows = 0, blocks = 0, iterations = 0;
+  /// Of the solves with a two-level preconditioner: their number, how often it was computed anew, and the
+  /// time for cutting the patches, for computing it and for iterating.
+  long coarseSolves = 0, builds = 0;
+  double layoutUs = 0, buildUs = 0, iterateUs = 0;
   double kindUs[3] = {}; // of gatherUs: block matrices, scalar ones in blocks, regrouped ones
   long kindCount[3] = {}, kindEntries[3] = {};
 };

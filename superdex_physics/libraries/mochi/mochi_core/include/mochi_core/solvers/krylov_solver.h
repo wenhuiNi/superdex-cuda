@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+// Modified by superdex-cuda: twoLevelTol.
+
 #pragma once
 
 #include <mochi_core/linear_algebra/matrix.h>
@@ -73,6 +75,8 @@ struct KrylovSolverParams {
   // Whether to abort the solve if the matrix is detected not to be symmetric positive definite.
   // Only applies to symmetric positive-definite solvers such as CG and variations.
   bool abortIfNotSpd = LinearSolverParams{}.abortIfNotSpd;
+  // superdex-cuda: see LinearSolverParams::twoLevelTol.
+  double twoLevelTol = static_cast<double>(LinearSolverParams{}.twoLevelTol);
   // Number of solves after which the preconditioner is updated during preconditioner recycling. A
   // value of 1 means the preconditioner is updated every solve. Higher values allow reusing the
   // same preconditioner across multiple solves. Recycling is not supported with CUDA solvers.

@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+// Modified by superdex-cuda: twoLevelTol.
+
 #pragma once
 
 // PLEASE DO NOT ADD OTHER INCLUDES HERE. This header is included in the mochi_physics public API.
@@ -455,6 +457,22 @@ struct LinearSolverParams {
    */
   bool abortIfNotSpd = false;
 
+  /**
+   * @brief Added by superdex-cuda: gives @ref LinearSolverType::CudaCG with @ref
+   * PreconditionerType::BlockJacobi a second, coarse level, and stops the solve when its error, in the
+   * energy norm, is about this share of the solution. 0 leaves the coarse level out.
+   *
+   * @details The preconditioner then inverts patches of a few dozen neighbouring nodes instead of
+   * single nodes, and moves pairs of neighbouring patches as rigid pieces, so that a force crosses a
+   * soft body within a few iterations. The solve also stops when the preconditioner-induced norm of the
+   * residual falls to @ref absTol. @ref relTol and @ref normType are not used.
+   *
+   * @note Only for islands with a soft body. An island without one, one that is too large for it, and
+   * a solve that breaks down with it are solved with block Jacobi and its tolerances.
+   * @note 1e-2 is a good value.
+   */
+  real twoLevelTol = 0_r;
+
   /** @brief Verbosity level for logging output. */
   VerbosityLevel verbosity = VerbosityLevel::Warning;
 
@@ -472,6 +490,7 @@ struct LinearSolverParams {
   MOCHI_FIELD(maxIter)
   MOCHI_FIELD(restartSize)
   MOCHI_FIELD(abortIfNotSpd)
+  MOCHI_FIELD(twoLevelTol)
   MOCHI_FIELD(verbosity)
   MOCHI_STRUCT_END()
 };

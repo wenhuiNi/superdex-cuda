@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+// Modified by superdex-cuda: the actors' node positions can be read, for solvers that build a coarse level of their own.
+
 #pragma once
 
 #include <mochi_core/linear_algebra/actor_pseudo_matrix.h>
@@ -211,6 +213,11 @@ struct IslandOperators {
 
   // Const reference to the interaction matrices.
   [[nodiscard]] auto const& GetInteractionMatrices() const;
+
+  // superdex-cuda: what each actor says about its nodes, in the order of the actor matrices, or empty.
+  [[nodiscard]] std::vector<ActorPreconditionerInfo<T>> const& GetActorPreconditioners() const {
+    return _actorPreconditioners;
+  }
 
   // Condense all matrices into a single global SparseMatrix
   [[nodiscard]] SparseMatrix<T> FullSparseMatrix() const;
